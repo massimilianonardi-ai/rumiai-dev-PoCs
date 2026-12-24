@@ -1,0 +1,164 @@
+#!/bin/sh
+# Disposable experiment only. Never use this permissive test profile in production.
+set -eu
+[ "$(id -u)" = 0 ] || { echo 'Run with sudo on the NAS VM' >&2; exit 1; }
+for cmd in podman apparmor_parser mount umount mountpoint timeout; do
+    command -v "$cmd" >/dev/null || { echo "Missing: $cmd" >&2; exit 2; }
+done
+[ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ] || exit 3
+image=$(podman inspect --format '{{.Image}}' jellyfin)
+work=$(mktemp -d /var/tmp/nas-aa-poc.XXXXXX)
+name="nas-aa-poc-${work##*.}"
+profile="$work/profile"
+reader=
+writer=
+loaded=no
+cleanup()
+{
+    rc=$?
+    set +e
+    ok=yes
+    for id in "$reader" "$writer"; do
+        if [ -n "$id" ]; then
+            podman rm -f -- "$id" >/dev/null || ok=no
+        fi
+    done
+    if [ "$ok" = yes ] && [ "$loaded" = yes ]; then
+        apparmor_parser -R "$profile" || ok=no
+    fi
+    if [ "$ok" = yes ]; then
+        for path in "$work/nas/late" "$work/nas/initial" "$work/nas"; do
+            if mountpoint -q -- "$path"; then
+                umount -- "$path" || ok=no
+            fi
+        done
+    fi
+    if [ "$ok" = yes ]; then
+        rm -rf -- "$work"
+    else
+        echo "Cleanup incomplete; inspect disposable resources: $work / $name" >&2
+        rc=1
+    fi
+    exit "$rc"
+}
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+policy()
+{
+    {
+        printf 'profile %s flags=(attach_disconnected,mediate_deleted) {\n' "$name"
+        printf '  file,\n  signal,\n'
+        if [ "$1" = ro ]; then
+            printf '  audit deny /srv/nas/ wl,\n  audit deny /srv/nas/** wl,\n'
+        fi
+        printf '}\n'
+    } > "$profile"
+}
+expect()
+{
+    want=$1
+    shift
+    if "$@"; then got=allow; else got=deny; fi
+    printf 'expected=%s observed=%s: %s\n' "$want" "$got" "$*"
+    [ "$got" = "$want" ]
+}
+exec_in()
+{
+    id=$1
+    shift
+    timeout 15 podman exec "$id" /bin/sh -c "$1"
+}
+request_live()
+{
+    rm -f -- "$work/probe/result"
+    : > "$work/probe/go"
+    i=0
+    while [ ! -f "$work/probe/result" ] && [ "$i" -lt 100 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    [ -f "$work/probe/result" ]
+    cat "$work/probe/result"
+}
+mkdir -- "$work/nas" "$work/probe"
+chmod 0777 "$work/probe"
+mount -t tmpfs -o size=8m,mode=0755 tmpfs "$work/nas"
+mount --make-rshared "$work/nas"
+mkdir -- "$work/nas/initial" "$work/nas/late"
+mount -t tmpfs -o size=4m,mode=0777 tmpfs "$work/nas/initial"
+printf 'sample\n' > "$work/nas/initial/sample"
+chmod 0666 "$work/nas/initial/sample"
+policy rw
+apparmor_parser -a -T "$profile"
+loaded=yes
+reader=$(podman create --name "$name-reader" --pull=never --network=none \
+    --cap-drop=ALL --user 65534:65534 --security-opt "apparmor=$name" \
+    -v "$work/nas:/srv/nas:ro,rbind,rslave" \
+    -v "$work/probe:/probe:rw" --entrypoint /bin/sh "$image" -c '
+        exec 8>>/srv/nas/initial/already-open
+        : > /probe/ready
+        while :; do
+            if [ -f /probe/go ]; then
+                rm /probe/go
+                if printf "live\n" > /srv/nas/initial/live; then p=allow; else p=deny; fi
+                if (printf "fd\n" >&8); then f=allow; else f=deny; fi
+                printf "path=%s existing_fd=%s\n" "$p" "$f" > /probe/pending
+                mv /probe/pending /probe/result
+            fi
+            sleep 0.1
+        done
+    ')
+writer=$(podman create --name "$name-control" --pull=never --network=none \
+    --cap-drop=ALL --user 65534:65534 \
+    -v "$work/nas:/srv/nas:rw,rbind,rslave" \
+    --entrypoint /bin/sh "$image" -c 'exec sleep 600')
+podman start "$reader" "$writer" >/dev/null
+i=0
+while [ ! -f "$work/probe/ready" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+[ -f "$work/probe/ready" ] || { podman logs "$reader"; exit 4; }
+pid=$(podman inspect -f '{{.State.Pid}}' "$reader")
+printf 'Reader PID=%s profile=' "$pid"
+cat "/proc/$pid/attr/apparmor/current"
+[ "$(cat "/proc/$pid/attr/apparmor/current")" = "$name (enforce)" ]
+printf '\n=== RW baseline ===\n'
+expect allow exec_in "$reader" 'printf x > /srv/nas/initial/new'
+expect allow exec_in "$writer" 'printf x > /srv/nas/initial/control'
+baseline=$(request_live)
+printf '%s\n' "$baseline"
+[ "$baseline" = 'path=allow existing_fd=allow' ]
+printf '\n=== Reload same profile with RO policy ===\n'
+policy ro
+apparmor_parser -r -T "$profile"
+expect allow exec_in "$reader" 'cat /srv/nas/initial/sample'
+expect deny exec_in "$reader" 'printf x > /srv/nas/initial/new-ro'
+expect deny exec_in "$reader" 'printf x > /srv/nas/initial/sample'
+expect deny exec_in "$reader" 'rm /srv/nas/initial/sample'
+expect deny exec_in "$reader" 'mv /srv/nas/initial/sample /srv/nas/initial/renamed'
+expect deny exec_in "$reader" 'ln /srv/nas/initial/sample /srv/nas/initial/link'
+expect allow exec_in "$reader" 'printf ok > /probe/writable-state'
+expect allow exec_in "$writer" 'printf ok > /srv/nas/initial/control'
+[ "$(cat "$work/nas/initial/sample")" = sample ]
+live_ro=$(request_live)
+printf 'Existing process: %s\n' "$live_ro"
+case "$live_ro" in path=deny\ existing_fd=*) :;; *) exit 5;; esac
+printf '\n=== New RW mount after applying RO ===\n'
+mount -t tmpfs -o size=4m,mode=0777 tmpfs "$work/nas/late"
+printf 'late\n' > "$work/nas/late/sample"
+expect allow exec_in "$reader" 'cat /srv/nas/late/sample'
+expect deny exec_in "$reader" 'printf x > /srv/nas/late/reader'
+expect allow exec_in "$writer" 'printf x > /srv/nas/late/control'
+printf '\n=== Remove extra denial by replacing same profile ===\n'
+policy rw
+apparmor_parser -r -T "$profile"
+expect allow exec_in "$reader" 'printf x > /srv/nas/initial/new-rw'
+expect allow exec_in "$reader" 'printf x > /srv/nas/late/reader'
+live_rw=$(request_live)
+printf 'Existing process: %s\n' "$live_rw"
+case "$live_rw" in path=allow\ existing_fd=*) :;; *) exit 6;; esac
+[ "$pid" = "$(podman inspect -f '{{.State.Pid}}' "$reader")" ]
+printf '\nPASS: tested path operations, independent control container and late mount; same main PID.\n'
+printf 'Already-open descriptor while RO: %s\n' "$live_ro"
+printf 'This is not a production profile or a test of mmap, reboot persistence, or every write path.\n'
