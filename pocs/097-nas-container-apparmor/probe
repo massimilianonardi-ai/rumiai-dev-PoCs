@@ -20,7 +20,7 @@ cleanup()
     ok=yes
     for id in "$reader" "$writer"; do
         if [ -n "$id" ]; then
-            podman rm -f -- "$id" >/dev/null || ok=no
+            podman rm -f -v -- "$id" >/dev/null || ok=no
         fi
     done
     if [ "$ok" = yes ] && [ "$loaded" = yes ]; then
@@ -58,15 +58,28 @@ expect()
 {
     want=$1
     shift
-    if "$@"; then got=allow; else got=deny; fi
+    if output=$("$@" 2>&1); then
+        got=allow
+    else
+        code=$?
+        case "$code" in
+            1|2) :;;
+            *) printf 'Unexpected execution status %s: %s\n' "$code" "$output" >&2; return 1;;
+        esac
+        case "$output" in
+            *'Permission denied'*|*'Operation not permitted'*) got=deny;;
+            *) printf 'Failure is not a permission diagnostic: %s\n' "$output" >&2; return 1;;
+        esac
+    fi
     printf 'expected=%s observed=%s: %s\n' "$want" "$got" "$*"
+    [ -z "$output" ] || printf '%s\n' "$output"
     [ "$got" = "$want" ]
 }
 exec_in()
 {
     id=$1
     shift
-    timeout 15 podman exec "$id" /bin/sh -c "$1"
+    timeout 15 podman exec --env LC_ALL=C "$id" /bin/sh -c "$1"
 }
 request_live()
 {
@@ -91,7 +104,7 @@ chmod 0666 "$work/nas/initial/sample"
 policy rw
 apparmor_parser -a -T "$profile"
 loaded=yes
-reader=$(podman create --name "$name-reader" --pull=never --network=none \
+reader=$(podman create --name "$name-reader" --pull=never --network=none --image-volume=ignore \
     --cap-drop=ALL --user 65534:65534 --security-opt "apparmor=$name" \
     -v "$work/nas:/srv/nas:ro,rbind,rslave" \
     -v "$work/probe:/probe:rw" --entrypoint /bin/sh "$image" -c '
@@ -108,7 +121,7 @@ reader=$(podman create --name "$name-reader" --pull=never --network=none \
             sleep 0.1
         done
     ')
-writer=$(podman create --name "$name-control" --pull=never --network=none \
+writer=$(podman create --name "$name-control" --pull=never --network=none --image-volume=ignore \
     --cap-drop=ALL --user 65534:65534 \
     -v "$work/nas:/srv/nas:rw,rbind,rslave" \
     --entrypoint /bin/sh "$image" -c 'exec sleep 600')
